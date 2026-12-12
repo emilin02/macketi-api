@@ -10,6 +10,10 @@ from jose import JWTError, jwt
 from passlib.context import CryptContext
 
 from app.core.config import settings
+from app.core.wordpress_passwords import (
+    is_wordpress_hash,
+    verify_wordpress_password,
+)
 
 
 # ============================================================
@@ -34,7 +38,19 @@ def hash_password(password: str) -> str:
 
 def verify_password(plain_password: str, password_hash: str) -> bool:
     """Verifica que una contraseña coincide con su hash."""
-    return pwd_context.verify(plain_password, password_hash)
+    if is_wordpress_hash(password_hash):
+        return verify_wordpress_password(
+            plain_password,
+            password_hash,
+        )
+
+    try:
+        return pwd_context.verify(
+            plain_password,
+            password_hash,
+        )
+    except (ValueError, TypeError):
+        return False
 
 
 # ============================================================
