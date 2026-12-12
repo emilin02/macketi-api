@@ -263,6 +263,7 @@ async def test_restore_stock():
         SimpleNamespace(
             offer_id=1,
             quantity=3,
+            stock_reserved=3,
         )
     ]
 
@@ -287,6 +288,7 @@ async def test_restore_out_of_stock_offer():
         SimpleNamespace(
             offer_id=1,
             quantity=4,
+            stock_reserved=4,
         )
     ]
 
@@ -310,6 +312,7 @@ async def test_unlimited_stock_unchanged():
         SimpleNamespace(
             offer_id=1,
             quantity=10,
+            stock_reserved=0,
         )
     ]
 
@@ -455,3 +458,54 @@ async def test_repeated_status_update_is_safe():
     assert result.status == OrderStatus.CANCELLED
     db.flush.assert_not_awaited()
     assert db.execute.await_count == 1
+
+@pytest.mark.asyncio
+async def test_restore_stock_after_switch_to_unlimited():
+    offer = SimpleNamespace(
+        stock=7,
+        stock_unlimited=True,
+        status=OfferStatus.ACTIVE,
+        deleted_at=None,
+    )
+
+    order = make_order()
+
+    order.items = [
+        SimpleNamespace(
+            offer_id=1,
+            quantity=3,
+            stock_reserved=3,
+        )
+    ]
+
+    db = make_db(offer)
+
+    await orders._restore_order_stock(db, order)
+
+    assert offer.stock == 10
+
+
+@pytest.mark.asyncio
+async def test_no_stock_restore_after_switch_to_limited():
+    offer = SimpleNamespace(
+        stock=5,
+        stock_unlimited=False,
+        status=OfferStatus.ACTIVE,
+        deleted_at=None,
+    )
+
+    order = make_order()
+
+    order.items = [
+        SimpleNamespace(
+            offer_id=1,
+            quantity=3,
+            stock_reserved=0,
+        )
+    ]
+
+    db = make_db(offer)
+
+    await orders._restore_order_stock(db, order)
+
+    assert offer.stock == 5

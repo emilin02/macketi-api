@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from sqlalchemy import ForeignKey, Integer, Numeric, String
+from sqlalchemy import CheckConstraint, ForeignKey, Integer, Numeric, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -27,6 +27,13 @@ class OrderItem(Base, TimestampMixin):
     """Línea de un pedido."""
 
     __tablename__ = "order_items"
+
+    __table_args__ = (
+        CheckConstraint(
+            "stock_reserved >= 0 AND stock_reserved <= quantity",
+            name="ck_order_items_stock_reserved",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
 
@@ -65,6 +72,12 @@ class OrderItem(Base, TimestampMixin):
     # ----------------------------------------------------------
     unit_price: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    # Units actually deducted when the order was created.
+    stock_reserved: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+    )
     line_total: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
 
     # ----------------------------------------------------------

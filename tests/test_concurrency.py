@@ -226,6 +226,7 @@ async def test_concurrent_orders_no_overselling(
 
             assert len(items) == 1
             assert items[0].quantity == 1
+            assert items[0].stock_reserved == 1
 
     finally:
         # ----------------------------------------------------

@@ -166,10 +166,10 @@ async def _restore_order_stock(
                 ),
             )
 
-        if offer.stock_unlimited:
+        if item.stock_reserved == 0:
             continue
 
-        offer.stock += item.quantity
+        offer.stock += item.stock_reserved
 
         if (
             offer.deleted_at is None
@@ -385,6 +385,7 @@ async def create_order(
             "product_image_url": image_url,
             "unit_price": unit_price,
             "quantity": item_data.quantity,
+                "stock_reserved": 0 if offer.stock_unlimited else item_data.quantity,
             "line_total": line_total,
         })
 
