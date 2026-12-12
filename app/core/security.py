@@ -21,8 +21,9 @@ from app.core.wordpress_passwords import (
 # ============================================================
 
 pwd_context = CryptContext(
-    schemes=["bcrypt"],
+    schemes=["bcrypt_sha256", "bcrypt"],
     deprecated="auto",
+    bcrypt_sha256__rounds=12,
     bcrypt__rounds=12,
 )
 
@@ -49,6 +50,18 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
             plain_password,
             password_hash,
         )
+    except (ValueError, TypeError):
+        return False
+
+
+def password_needs_upgrade(password_hash: str) -> bool:
+    """Check whether a verified password uses a legacy hash."""
+
+    if is_wordpress_hash(password_hash):
+        return True
+
+    try:
+        return pwd_context.needs_update(password_hash)
     except (ValueError, TypeError):
         return False
 

@@ -5,13 +5,14 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser
 from app.core.security import (
     create_access_token,
     hash_password,
+    password_needs_upgrade,
     verify_password,
 )
 from app.db.session import get_db
@@ -21,6 +22,40 @@ from app.schemas.user import UserCreate, UserRead
 
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+async def upgrade_password_if_needed(
+    db: AsyncSession,
+    user: User,
+    password: str,
+) -> None:
+    old_hash = user.password_hash
+
+    if not password_needs_upgrade(old_hash):
+        return
+
+    new_hash = hash_password(password)
+
+    result = await db.execute(
+        update(User)
+        .where(
+            User.id == user.id,
+            User.password_hash == old_hash,
+            User.is_active.is_(True),
+            User.deleted_at.is_(None),
+        )
+        .values(password_hash=new_hash)
+        .execution_options(synchronize_session=False)
+    )
+
+    if result.rowcount != 1:
+        raise HTTPException(
+            status_code=401,
+            detail="Credentials changed. Please log in again.",
+        )
+
+    await db.refresh(user)
+
+
 
 
 # ============================================================
@@ -98,6 +133,10 @@ async def login(
         )
 
     # Crear el token.
+    await upgrade_password_if_needed(
+        db, user, data.password
+    )
+
     token = create_access_token(subject=user.id)
 
     return TokenResponse(access_token=token, user=user)
@@ -153,6 +192,10 @@ async def login_swagger(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Usuario inactivo",
         )
+
+    await upgrade_password_if_needed(
+        db, user, form_data.password
+    )
 
     token = create_access_token(subject=user.id)
 

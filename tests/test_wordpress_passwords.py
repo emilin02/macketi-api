@@ -131,3 +131,58 @@ def test_wordpress_long_password():
         password + "B",
         password_hash,
     )
+from app.core.security import password_needs_upgrade
+
+
+def test_native_hash_uses_secure_format():
+    password_hash = hash_password(PASSWORD)
+
+    assert password_hash.startswith("$bcrypt-sha256$")
+    assert verify_password(PASSWORD, password_hash)
+    assert not password_needs_upgrade(password_hash)
+
+
+def test_wordpress_bcrypt_needs_upgrade(wp_bcrypt_hash):
+    assert password_needs_upgrade(wp_bcrypt_hash)
+
+
+def test_wordpress_phpass_needs_upgrade(wp_phpass_hash):
+    assert password_needs_upgrade(wp_phpass_hash)
+
+
+def test_old_native_bcrypt_needs_upgrade():
+    old_hash = bcrypt.using(rounds=4).hash(PASSWORD)
+
+    assert verify_password(PASSWORD, old_hash)
+    assert password_needs_upgrade(old_hash)
+
+
+def test_native_long_password_no_truncation():
+    password = "A" * 100
+
+    password_hash = hash_password(password)
+
+    assert verify_password(password, password_hash)
+
+    assert not verify_password(
+        password + "B",
+        password_hash,
+    )
+
+    assert not verify_password(
+        "A" * 99 + "B",
+        password_hash,
+    )
+
+
+def test_native_unicode_password():
+    password = "ContraseñaSeguraÑ" * 10
+
+    password_hash = hash_password(password)
+
+    assert verify_password(password, password_hash)
+
+    assert not verify_password(
+        password + "X",
+        password_hash,
+    )
