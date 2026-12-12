@@ -19,7 +19,8 @@ from app.models.address import Address
 from app.models.offer import Offer, OfferStatus
 from app.models.order import Order, OrderStatus, PaymentMethod
 from app.models.order_item import OrderItem
-from app.models.product import Product
+from app.models.product import Product, ProductApprovalStatus
+from app.models.store import Store
 from app.models.user import UserRole
 
 from app.schemas.order import (
@@ -273,6 +274,13 @@ async def create_order(
         result = await db.execute(
             select(Offer)
             .where(Offer.id == item_data.offer_id)
+            .where(
+                Offer.store.has(
+                    Store.is_active.is_(True)
+                    & Store.is_verified.is_(True)
+                    & Store.deleted_at.is_(None)
+                )
+            )
             .where(Offer.deleted_at.is_(None))
             .with_for_update(of=Offer)
         )
@@ -319,6 +327,11 @@ async def create_order(
             select(Product)
             .options(selectinload(Product.images))
             .where(Product.id == offer.product_id)
+            .where(Product.is_active.is_(True))
+            .where(
+                Product.approval_status
+                == ProductApprovalStatus.APPROVED
+            )
         )
 
         product = result.scalar_one_or_none()
@@ -335,7 +348,7 @@ async def create_order(
 
         unit_price = Decimal(str(offer.price))
 
-        if not unit_price.is_finite() or unit_price < ZERO:
+        if not unit_price.is_finite() or unit_price <= ZERO:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Precio inválido para la oferta {offer.id}",
@@ -588,6 +601,12 @@ async def cancel_order(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Solo el comprador puede cancelar este pedido",
+        )
+
+    if order.payment_method != PaymentMethod.COD:
+        raise HTTPException(
+            status_code=409,
+            detail="This order requires payment review",
         )
 
     if order.status != OrderStatus.PENDING:

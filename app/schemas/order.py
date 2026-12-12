@@ -17,8 +17,8 @@ from app.models.order import OrderStatus, PaymentMethod
 class OrderItemCreate(BaseModel):
     """Datos para crear una línea de pedido."""
 
-    offer_id: int
-    quantity: int = Field(gt=0)
+    offer_id: int = Field(gt=0)
+    quantity: int = Field(gt=0, le=10000)
 
 
 class OrderItemRead(BaseModel):
@@ -49,10 +49,10 @@ class OrderCreate(BaseModel):
     """
 
     # Dirección de envío (el cliente elige una de sus direcciones).
-    shipping_address_id: int
+    shipping_address_id: int = Field(gt=0)
 
     # Items del pedido.
-    items: list[OrderItemCreate] = Field(min_length=1)
+    items: list[OrderItemCreate] = Field(min_length=1, max_length=100)
 
     # Notas opcionales.
     customer_note: str | None = None
