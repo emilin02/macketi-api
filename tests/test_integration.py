@@ -467,3 +467,187 @@ async def test_complete_marketplace_flow(
     await integration_session.refresh(db_offer)
 
     assert db_offer.stock == 10
+
+@pytest.mark.asyncio
+async def test_catalog_offer_filters(
+    client,
+    integration_session,
+):
+    from decimal import Decimal
+
+    from app.models.store import Store
+    from app.models.product import (
+        Product,
+        ProductApprovalStatus,
+    )
+
+    suffix = uuid4().hex
+
+    vendor = User(
+        email=f"catalog-{suffix}@example.com",
+        password_hash="test-only",
+        roles=[UserRole.VENDOR],
+    )
+
+    integration_session.add(vendor)
+    await integration_session.flush()
+
+    store_a = Store(
+        owner_id=vendor.id,
+        name="Catalog Store A",
+        slug=f"catalog-a-{suffix}",
+        is_active=True,
+        is_verified=True,
+    )
+
+    store_b = Store(
+        owner_id=vendor.id,
+        name="Catalog Store B",
+        slug=f"catalog-b-{suffix}",
+        is_active=True,
+        is_verified=True,
+    )
+
+    hidden_store = Store(
+        owner_id=vendor.id,
+        name="Unverified Store",
+        slug=f"catalog-hidden-{suffix}",
+        is_active=True,
+        is_verified=False,
+    )
+
+    product_a = Product(
+        name=f"Catalog A {suffix}",
+        slug=f"catalog-product-a-{suffix}",
+        is_active=True,
+        approval_status=ProductApprovalStatus.APPROVED,
+    )
+
+    product_b = Product(
+        name=f"Catalog B {suffix}",
+        slug=f"catalog-product-b-{suffix}",
+        is_active=True,
+        approval_status=ProductApprovalStatus.APPROVED,
+    )
+
+    integration_session.add_all([
+        store_a,
+        store_b,
+        hidden_store,
+        product_a,
+        product_b,
+    ])
+
+    await integration_session.flush()
+
+    integration_session.add_all([
+        Offer(
+            product_id=product_a.id,
+            store_id=store_a.id,
+            price=Decimal("5000"),
+            stock=0,
+            stock_unlimited=False,
+            status=OfferStatus.ACTIVE,
+        ),
+        Offer(
+            product_id=product_a.id,
+            store_id=store_b.id,
+            price=Decimal("8000"),
+            stock=10,
+            stock_unlimited=False,
+            status=OfferStatus.ACTIVE,
+        ),
+        Offer(
+            product_id=product_b.id,
+            store_id=store_b.id,
+            price=Decimal("6000"),
+            stock=10,
+            stock_unlimited=False,
+            status=OfferStatus.ACTIVE,
+        ),
+        Offer(
+            product_id=product_a.id,
+            store_id=hidden_store.id,
+            price=Decimal("1000"),
+            stock=10,
+            stock_unlimited=False,
+            status=OfferStatus.ACTIVE,
+        ),
+    ])
+
+    await integration_session.commit()
+
+    async def search(**filters):
+        response = await client.get(
+            f"{PREFIX}/products",
+            params={
+                "q": suffix,
+                **filters,
+            },
+        )
+
+        products = check(response, 200)
+
+        assert int(
+            response.headers["X-Total-Count"]
+        ) == len(products)
+
+        return [
+            product["id"]
+            for product in products
+        ]
+
+    # Price and availability must match the same offer.
+    assert await search(
+        max_price=6000,
+        in_stock=True,
+    ) == [product_b.id]
+
+    # Store and availability must match the same offer.
+    assert await search(
+        store_id=store_a.id,
+        in_stock=True,
+    ) == []
+
+    # Both price limits must match the same offer.
+    assert await search(
+        min_price=5500,
+        max_price=7000,
+    ) == [product_b.id]
+
+    # Unverified stores must not affect search results.
+    assert await search(
+        max_price=2000,
+    ) == []
+
+    assert await search(
+        store_id=hidden_store.id,
+    ) == []
+
+    # Sort using the cheapest matching available offer.
+    assert await search(
+        in_stock=True,
+        order_by="price_asc",
+    ) == [
+        product_b.id,
+        product_a.id,
+    ]
+
+    assert await search(
+        in_stock=True,
+        order_by="price_desc",
+    ) == [
+        product_a.id,
+        product_b.id,
+    ]
+
+    # Invalid price range.
+    response = await client.get(
+        f"{PREFIX}/products",
+        params={
+            "min_price": 9000,
+            "max_price": 1000,
+        },
+    )
+
+    assert response.status_code == 400

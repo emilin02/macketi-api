@@ -105,49 +105,54 @@ async def list_products(
     # ----------------------------------------------------------
     # Filtros que requieren JOIN con offers
     # ----------------------------------------------------------
-    # Subquery de ofertas activas con stock.
-    active_offers = (
-        select(Offer.product_id)
-        .where(Offer.status == OfferStatus.ACTIVE)
-        .where(Offer.deleted_at.is_(None))
-        .where(
-            Offer.store.has(
-                Store.is_active.is_(True)
-                & Store.is_verified.is_(True)
-                & Store.deleted_at.is_(None)
-            )
+    # All commercial filters must match the same offer.
+    offer_conditions = [
+        Offer.status == OfferStatus.ACTIVE,
+        Offer.deleted_at.is_(None),
+        Offer.store.has(
+            Store.is_active.is_(True)
+            & Store.is_verified.is_(True)
+            & Store.deleted_at.is_(None)
+        ),
+    ]
+
+    if (
+        min_price is not None
+        and max_price is not None
+        and min_price > max_price
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Minimum price cannot exceed maximum price",
         )
-    )
 
     if in_stock:
-        stmt = stmt.where(
-            Product.id.in_(
-                active_offers.where(
-                    (Offer.stock_unlimited.is_(True)) | (Offer.stock > 0)
-                )
-            )
+        offer_conditions.append(
+            Offer.stock_unlimited.is_(True) | (Offer.stock > 0)
         )
 
     if store_id is not None:
-        stmt = stmt.where(
-            Product.id.in_(
-                active_offers.where(Offer.store_id == store_id)
-            )
-        )
+        offer_conditions.append(Offer.store_id == store_id)
 
-    # Rango de precio: usamos EXISTS con subquery.
     if min_price is not None:
-        stmt = stmt.where(
-            Product.id.in_(
-                active_offers.where(Offer.price >= min_price)
-            )
-        )
+        offer_conditions.append(Offer.price >= min_price)
 
     if max_price is not None:
+        offer_conditions.append(Offer.price <= max_price)
+
+    if (
+        in_stock
+        or store_id is not None
+        or min_price is not None
+        or max_price is not None
+    ):
+        matching_offers = (
+            select(Offer.product_id)
+            .where(*offer_conditions)
+        )
+
         stmt = stmt.where(
-            Product.id.in_(
-                active_offers.where(Offer.price <= max_price)
-            )
+            Product.id.in_(matching_offers)
         )
 
     # ----------------------------------------------------------
@@ -185,8 +190,7 @@ async def list_products(
                 Offer.product_id,
                 func.min(Offer.price).label("min_price"),
             )
-            .where(Offer.status == OfferStatus.ACTIVE)
-            .where(Offer.deleted_at.is_(None))
+            .where(*offer_conditions)
             .group_by(Offer.product_id)
             .subquery()
         )
@@ -204,7 +208,11 @@ async def list_products(
     # ----------------------------------------------------------
     # Paginación
     # ----------------------------------------------------------
-    stmt = stmt.limit(limit).offset(offset)
+    stmt = (
+        stmt.order_by(Product.id.asc())
+        .limit(limit)
+        .offset(offset)
+    )
 
     result = await db.execute(stmt)
     return list(result.scalars().all())
