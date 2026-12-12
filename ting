@@ -1,0 +1,184 @@
+[1mdiff --git a/alembic/versions/03a6fb9dcd07_add_order_number_sequence.py b/alembic/versions/03a6fb9dcd07_add_order_number_sequence.py[m
+[1mnew file mode 100644[m
+[1mindex 0000000..a2dcf33[m
+[1m--- /dev/null[m
+[1m+++ b/alembic/versions/03a6fb9dcd07_add_order_number_sequence.py[m
+[36m@@ -0,0 +1,37 @@[m
+[32m+[m[32m"""add order number sequence[m
+[32m+[m
+[32m+[m[32mRevision ID: 03a6fb9dcd07[m
+[32m+[m[32mRevises: 8e0eafeec0a0[m
+[32m+[m[32mCreate Date: 2026-11-12 19:59:17.849784[m
+[32m+[m
+[32m+[m[32m"""[m
+[32m+[m[32mfrom typing import Sequence, Union[m
+[32m+[m
+[32m+[m[32mfrom alembic import op[m
+[32m+[m[32mimport sqlalchemy as sa[m
+[32m+[m
+[32m+[m
+[32m+[m[32m# revision identifiers, used by Alembic.[m
+[32m+[m[32mrevision: str = '03a6fb9dcd07'[m
+[32m+[m[32mdown_revision: Union[str, Sequence[str], None] = '8e0eafeec0a0'[m
+[32m+[m[32mbranch_labels: Union[str, Sequence[str], None] = None[m
+[32m+[m[32mdepends_on: Union[str, Sequence[str], None] = None[m
+[32m+[m
+[32m+[m
+[32m+[m[32mdef upgrade() -> None:[m
+[32m+[m[32m    """Upgrade schema."""[m
+[32m+[m[32m    op.execute("""[m
+[32m+[m[32m        CREATE SEQUENCE order_number_seq[m
+[32m+[m[32m        START WITH 1[m
+[32m+[m[32m        INCREMENT BY 1[m
+[32m+[m[32m        NO CYCLE;[m
+[32m+[m[32m    """)[m
+[32m+[m[32m    op.execute("""[m
+[32m+[m[32m        GRANT USAGE ON SEQUENCE order_number_seq TO macketi;[m
+[32m+[m[32m    """)[m
+[32m+[m
+[32m+[m[32mdef downgrade() -> None:[m
+[32m+[m[32m    """Downgrade schema."""[m
+[32m+[m[32m    op.execute("""[m
+[32m+[m[32m        DROP SEQUENCE IF EXISTS order_number_seq;[m
+[32m+[m[32m    """)[m
+[1mdiff --git a/app/api/v1/endpoints/orders.py b/app/api/v1/endpoints/orders.py[m
+[1mindex 8ef0790..2fa8ea0 100644[m
+[1m--- a/app/api/v1/endpoints/orders.py[m
+[1m+++ b/app/api/v1/endpoints/orders.py[m
+[36m@@ -6,7 +6,7 @@[m [mfrom datetime import datetime, timezone[m
+ from typing import Annotated[m
+ [m
+ from fastapi import APIRouter, Depends, HTTPException, status[m
+[31m-from sqlalchemy import func, select[m
+[32m+[m[32mfrom sqlalchemy import func, select, text[m
+ from sqlalchemy.orm import selectinload[m
+ from sqlalchemy.ext.asyncio import AsyncSession[m
+ [m
+[36m@@ -30,20 +30,18 @@[m [mrouter = APIRouter(prefix="/orders", tags=["orders"])[m
+ [m
+ async def _generate_order_number(db: AsyncSession) -> str:[m
+     """[m
+[31m-    Genera un número de pedido único en formato MK-YYYY-NNNNN.[m
+[31m-    Cuenta los pedidos del año actual y suma 1.[m
+[32m+[m[32m    Genera un número de pedido único en formato MK-YYYY-NNNNN[m
+[32m+[m[32m    utilizando una secuencia de PostgreSQL.[m
+     """[m
+     year = datetime.now(timezone.utc).year[m
+[31m-    prefix = f"MK-{year}-"[m
+ [m
+[31m-    # Contar pedidos del año actual.[m
+     result = await db.execute([m
+[31m-        select(func.count(Order.id))[m
+[31m-        .where(Order.order_number.like(f"{prefix}%"))[m
+[32m+[m[32m        text("SELECT nextval('order_number_seq')")[m
+     )[m
+[31m-    count = result.scalar() or 0[m
+ [m
+[31m-    return f"{prefix}{count + 1:05d}"[m
+[32m+[m[32m    sequence_number = result.scalar_one()[m
+[32m+[m
+[32m+[m[32m    return f"MK-{year}-{sequence_number:05d}"[m
+ [m
+ [m
+ # ============================================================[m
+[36m@@ -72,10 +70,10 @@[m [masync def create_order([m
+     # 1. Validar la dirección de envío.[m
+     # ----------------------------------------------------------[m
+     result = await db.execute([m
+[31m-        select(Address)[m
+[31m-        .where(Address.id == data.shipping_address_id)[m
+[31m-        .where(Address.user_id == current_user.id)[m
+[31m-        .where(Address.deleted_at.is_(None))[m
+[32m+[m[32m        select(Offer)[m
+[32m+[m[32m        .where(Offer.id == item_data.offer_id)[m
+[32m+[m[32m        .where(Offer.deleted_at.is_(None))[m
+[32m+[m[32m        .with_for_update(of=Offer)[m
+     )[m
+     address = result.scalar_one_or_none()[m
+ [m
+[36m@@ -85,13 +83,27 @@[m [masync def create_order([m
+             detail="Dirección de envío no encontrada",[m
+         )[m
+ [m
+[32m+[m[32m    # Validar que no existan ofertas repetidas.[m
+[32m+[m[32m    offer_ids = [item.offer_id for item in data.items][m
+[32m+[m
+[32m+[m[32m    if len(offer_ids) != len(set(offer_ids)):[m
+[32m+[m[32m        raise HTTPException([m
+[32m+[m[32m            status_code=status.HTTP_400_BAD_REQUEST,[m
+[32m+[m[32m            detail="No se permiten ofertas repetidas en un mismo pedido",[m
+[32m+[m[32m        )[m
+[32m+[m
+[32m+[m
+[32m+[m
+     # ----------------------------------------------------------[m
+     # 2. Validar las ofertas y calcular totales.[m
+     # ----------------------------------------------------------[m
+     subtotal = 0.0[m
+     order_items_to_create: list[dict] = [][m
+ [m
+[31m-    for item_data in data.items:[m
+[32m+[m[32m    for item_data in sorted([m
+[32m+[m[32m        data.items,[m
+[32m+[m[32m        key=lambda item: item.offer_id[m
+[32m+[m[32m    ):[m
+         # Buscar la oferta.[m
+         result = await db.execute([m
+             select(Offer)[m
+[1mdiff --git a/pyproject.toml b/pyproject.toml[m
+[1mindex 6491090..54dbab5 100644[m
+[1m--- a/pyproject.toml[m
+[1m+++ b/pyproject.toml[m
+[36m@@ -21,6 +21,7 @@[m [mdependencies = [[m
+ [m
+ [tool.pytest.ini_options][m
+ asyncio_mode = "auto"[m
+[32m+[m[32masyncio_default_fixture_loop_scope = "function"[m
+ [m
+ [build-system][m
+ requires = ["hatchling"][m
+[1mdiff --git a/test_order_number.py b/test_order_number.py[m
+[1mnew file mode 100644[m
+[1mindex 0000000..5e2547d[m
+[1m--- /dev/null[m
+[1m+++ b/test_order_number.py[m
+[36m@@ -0,0 +1,17 @@[m
+[32m+[m[32mimport asyncio[m
+[32m+[m
+[32m+[m[32mfrom app.db.session import async_session_factory, engine[m
+[32m+[m[32mfrom app.api.v1.endpoints.orders import _generate_order_number[m
+[32m+[m
+[32m+[m
+[32m+[m[32masync def main():[m
+[32m+[m[32m    async with async_session_factory() as db:[m
+[32m+[m[32m        order_number = await _generate_order_number(db)[m
+[32m+[m
+[32m+[m[32m        print(f"Número de pedido generado: {order_number}")[m
+[32m+[m
+[32m+[m[32m    await engine.dispose()[m
+[32m+[m
+[32m+[m
+[32m+[m[32mif __name__ == "__main__":[m
+[32m+[m[32m    asyncio.run(main())[m
+\ No newline at end of file[m
+[1mdiff --git a/tests/__init__.py b/tests/__init__.py[m
+[1mnew file mode 100644[m
+[1mindex 0000000..e69de29[m
+[1mdiff --git a/tests/test_orders.py b/tests/test_orders.py[m
+[1mnew file mode 100644[m
+[1mindex 0000000..77fe185[m
+[1m--- /dev/null[m
+[1m+++ b/tests/test_orders.py[m
+[36m@@ -0,0 +1,11 @@[m
+[32m+[m[32mdef test_order_number_format():[m
+[32m+[m[32m    """[m
+[32m+[m[32m    Comprueba que el formato de un número[m
+[32m+[m[32m    de pedido sea el esperado.[m
+[32m+[m[32m    """[m
+[32m+[m[32m    year = 2026[m
+[32m+[m[32m    sequence_number = 15[m
+[32m+[m
+[32m+[m[32m    order_number = f"MK-{year}-{sequence_number:05d}"[m
+[32m+[m
+[32m+[m[32m    assert order_number == "MK-2026-00015"[m
+\ No newline at end of file[m

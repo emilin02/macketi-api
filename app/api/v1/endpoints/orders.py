@@ -1,38 +1,83 @@
+
 # ============================================================
-# ENDPOINTS DE PEDIDOS
+# ENDPOINTS DE PEDIDOS - MACKETI API
 # ============================================================
 
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, select, text
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select, text
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentAdmin, CurrentUser
 from app.db.session import get_db
+
 from app.models.address import Address
 from app.models.offer import Offer, OfferStatus
 from app.models.order import Order, OrderStatus, PaymentMethod
 from app.models.order_item import OrderItem
-from app.models.store import Store
+from app.models.product import Product
 from app.models.user import UserRole
-from app.schemas.order import OrderCreate, OrderRead, OrderStatusUpdate
+
+from app.schemas.order import (
+    OrderCreate,
+    OrderRead,
+    OrderStatusUpdate,
+)
 
 
-router = APIRouter(prefix="/orders", tags=["orders"])
+router = APIRouter(
+    prefix="/orders",
+    tags=["orders"],
+)
+
+
+# ============================================================
+# CONSTANTES
+# ============================================================
+
+ZERO = Decimal("0.00")
+
+# Importe máximo permitido por Numeric(12, 2).
+MAX_ORDER_AMOUNT = Decimal("9999999999.99")
+
+ALLOWED_STATUS_TRANSITIONS = {
+    OrderStatus.PENDING: {
+        OrderStatus.CONFIRMED,
+        OrderStatus.CANCELLED,
+    },
+    OrderStatus.CONFIRMED: {
+        OrderStatus.PREPARING,
+        OrderStatus.SHIPPED,
+        OrderStatus.CANCELLED,
+    },
+    OrderStatus.PREPARING: {
+        OrderStatus.SHIPPED,
+        OrderStatus.CANCELLED,
+    },
+    OrderStatus.SHIPPED: {
+        OrderStatus.DELIVERED,
+    },
+}
 
 
 # ============================================================
 # HELPER: GENERAR NÚMERO DE PEDIDO
 # ============================================================
 
-async def _generate_order_number(db: AsyncSession) -> str:
+async def _generate_order_number(
+    db: AsyncSession,
+) -> str:
     """
-    Genera un número de pedido único en formato MK-YYYY-NNNNN
-    utilizando una secuencia de PostgreSQL.
+    Genera un número de pedido único utilizando
+    una secuencia de PostgreSQL.
+
+    Formato: MK-2026-00001
     """
+
     year = datetime.now(timezone.utc).year
 
     result = await db.execute(
@@ -45,7 +90,96 @@ async def _generate_order_number(db: AsyncSession) -> str:
 
 
 # ============================================================
-# CREAR PEDIDO (comprador)
+# HELPER: OBTENER UN PEDIDO
+# ============================================================
+
+async def _get_order(
+    db: AsyncSession,
+    order_number: str,
+    *,
+    lock: bool = False,
+) -> Order:
+    """
+    Obtiene un pedido con sus artículos.
+
+    Si lock=True, bloquea el registro hasta que
+    finalice la transacción.
+    """
+
+    query = (
+        select(Order)
+        .options(selectinload(Order.items))
+        .where(Order.order_number == order_number)
+    )
+
+    if lock:
+        query = query.with_for_update(of=Order)
+
+    result = await db.execute(query)
+
+    order = result.scalar_one_or_none()
+
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Pedido no encontrado",
+        )
+
+    return order
+
+
+# ============================================================
+# HELPER: RESTAURAR INVENTARIO
+# ============================================================
+
+async def _restore_order_stock(
+    db: AsyncSession,
+    order: Order,
+) -> None:
+    """
+    Devuelve al inventario las cantidades de un pedido.
+
+    Debe ejecutarse después de bloquear el pedido
+    y validar que puede cancelarse.
+    """
+
+    for item in sorted(
+        order.items,
+        key=lambda item: item.offer_id,
+    ):
+
+        result = await db.execute(
+            select(Offer)
+            .where(Offer.id == item.offer_id)
+            .with_for_update(of=Offer)
+        )
+
+        offer = result.scalar_one_or_none()
+
+        if offer is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"No se pudo restaurar el inventario "
+                    f"de la oferta {item.offer_id}"
+                ),
+            )
+
+        if offer.stock_unlimited:
+            continue
+
+        offer.stock += item.quantity
+
+        if (
+            offer.deleted_at is None
+            and offer.status == OfferStatus.OUT_OF_STOCK
+            and offer.stock > 0
+        ):
+            offer.status = OfferStatus.ACTIVE
+
+
+# ============================================================
+# CREAR PEDIDO (COMPRADOR)
 # ============================================================
 
 @router.post(
@@ -60,21 +194,36 @@ async def create_order(
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> Order:
     """
-    Crea un pedido a partir del carrito del cliente.
-    - Valida que la dirección de envío pertenezca al usuario.
-    - Valida que cada oferta exista, esté activa y tenga stock.
-    - Descuenta el stock de cada oferta.
-    - Calcula totales.
+    Crea un pedido a partir del carrito del comprador.
+
+    - Valida la dirección de envío.
+    - Valida las ofertas y sus existencias.
+    - Bloquea el inventario durante la transacción.
+    - Calcula los importes en el servidor.
+    - Guarda los datos históricos del pedido.
     """
-    # ----------------------------------------------------------
-    # 1. Validar la dirección de envío.
-    # ----------------------------------------------------------
+
+    # --------------------------------------------------------
+    # 1. VALIDAR MÉTODO DE PAGO
+    # --------------------------------------------------------
+
+    if data.payment_method != PaymentMethod.COD:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Actualmente solo se admite pago contra entrega",
+        )
+
+    # --------------------------------------------------------
+    # 2. VALIDAR DIRECCIÓN DE ENVÍO
+    # --------------------------------------------------------
+
     result = await db.execute(
-        select(Offer)
-        .where(Offer.id == item_data.offer_id)
-        .where(Offer.deleted_at.is_(None))
-        .with_for_update(of=Offer)
+        select(Address)
+        .where(Address.id == data.shipping_address_id)
+        .where(Address.user_id == current_user.id)
+        .where(Address.deleted_at.is_(None))
     )
+
     address = result.scalar_one_or_none()
 
     if address is None:
@@ -83,34 +232,51 @@ async def create_order(
             detail="Dirección de envío no encontrada",
         )
 
-    # Validar que no existan ofertas repetidas.
-    offer_ids = [item.offer_id for item in data.items]
+    # --------------------------------------------------------
+    # 3. VALIDAR ARTÍCULOS
+    # --------------------------------------------------------
+
+    if not data.items:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El pedido debe contener al menos un artículo",
+        )
+
+    offer_ids = [
+        item.offer_id for item in data.items
+    ]
 
     if len(offer_ids) != len(set(offer_ids)):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No se permiten ofertas repetidas en un mismo pedido",
+            detail="No se permiten ofertas repetidas en un pedido",
         )
 
+    # --------------------------------------------------------
+    # 4. VALIDAR OFERTAS Y CALCULAR IMPORTES
+    # --------------------------------------------------------
 
+    subtotal = ZERO
 
-    # ----------------------------------------------------------
-    # 2. Validar las ofertas y calcular totales.
-    # ----------------------------------------------------------
-    subtotal = 0.0
     order_items_to_create: list[dict] = []
+
+    # Ordenamos para adquirir los bloqueos siempre
+    # en el mismo orden y reducir posibles deadlocks.
 
     for item_data in sorted(
         data.items,
-        key=lambda item: item.offer_id
+        key=lambda item: item.offer_id,
     ):
-        # Buscar la oferta.
+
+        # Bloquear la oferta durante la transacción.
+
         result = await db.execute(
             select(Offer)
-            .options(selectinload(Offer.store))
             .where(Offer.id == item_data.offer_id)
             .where(Offer.deleted_at.is_(None))
+            .with_for_update(of=Offer)
         )
+
         offer = result.scalar_one_or_none()
 
         if offer is None:
@@ -119,42 +285,85 @@ async def create_order(
                 detail=f"Oferta {item_data.offer_id} no encontrada",
             )
 
+        # Comprobar estado de la oferta.
+
         if offer.status != OfferStatus.ACTIVE:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"La oferta {item_data.offer_id} no está activa",
+                detail=f"La oferta {offer.id} no está activa",
             )
 
-        # Verificar stock.
-        if not offer.stock_unlimited and offer.stock < item_data.quantity:
+        # No admitir productos que requieran
+        # una validación especial aún no implementada.
+
+        if offer.requires_prescription:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Stock insuficiente para la oferta {item_data.offer_id}",
+                detail="Esta oferta requiere autorización especial",
             )
 
-        # Buscar el producto para el snapshot.
-        # Nota: usamos lazy load aquí porque ya tenemos offer.product_id.
-        from app.models.product import Product
+        # Comprobar existencias.
+
+        if (
+            not offer.stock_unlimited
+            and offer.stock < item_data.quantity
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Stock insuficiente para la oferta {offer.id}",
+            )
+
+        # Obtener el producto y sus imágenes.
+
         result = await db.execute(
             select(Product)
             .options(selectinload(Product.images))
             .where(Product.id == offer.product_id)
         )
+
         product = result.scalar_one_or_none()
 
         if product is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Producto de la oferta {item_data.offer_id} no encontrado",
+                detail=f"Producto de la oferta {offer.id} no encontrado",
             )
 
-        # Calcular total de la línea.
-        unit_price = float(offer.price)
+        # ----------------------------------------------------
+        # CALCULAR PRECIO
+        # ----------------------------------------------------
+
+        unit_price = Decimal(str(offer.price))
+
+        if not unit_price.is_finite() or unit_price < ZERO:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Precio inválido para la oferta {offer.id}",
+            )
+
         line_total = unit_price * item_data.quantity
+
         subtotal += line_total
 
-        # Preparar el item.
-        image_url = product.images[0].url if product.images else None
+        if (
+            line_total > MAX_ORDER_AMOUNT
+            or subtotal > MAX_ORDER_AMOUNT
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="El importe supera el máximo permitido",
+            )
+
+        # Obtener imagen para el snapshot.
+
+        image_url = (
+            product.images[0].url
+            if product.images
+            else None
+        )
+
+        # Preparar el artículo del pedido.
+
         order_items_to_create.append({
             "offer_id": offer.id,
             "store_id": offer.store_id,
@@ -166,22 +375,42 @@ async def create_order(
             "line_total": line_total,
         })
 
-        # Descontar stock.
+        # ----------------------------------------------------
+        # DESCONTAR INVENTARIO
+        # ----------------------------------------------------
+
         if not offer.stock_unlimited:
+
             offer.stock -= item_data.quantity
+
             if offer.stock == 0:
                 offer.status = OfferStatus.OUT_OF_STOCK
 
-    # ----------------------------------------------------------
-    # 3. Crear el pedido.
-    # ----------------------------------------------------------
+    # --------------------------------------------------------
+    # 5. CALCULAR TOTALES
+    # --------------------------------------------------------
+
+    shipping_cost = ZERO
+    discount = ZERO
+
+    total = subtotal + shipping_cost - discount
+
+    # --------------------------------------------------------
+    # 6. GENERAR NÚMERO DE PEDIDO
+    # --------------------------------------------------------
+
     order_number = await _generate_order_number(db)
+
+    # --------------------------------------------------------
+    # 7. CREAR PEDIDO
+    # --------------------------------------------------------
 
     order = Order(
         order_number=order_number,
         buyer_id=current_user.id,
         shipping_address_id=address.id,
-        # Snapshot de la dirección.
+
+        # Snapshot de dirección.
         shipping_recipient_name=address.recipient_name,
         shipping_recipient_phone=address.recipient_phone,
         shipping_city=address.city,
@@ -190,105 +419,113 @@ async def create_order(
         shipping_reference=address.reference,
         shipping_latitude=address.latitude,
         shipping_longitude=address.longitude,
-        # Estado y pago.
+
+        # Estado y método de pago.
         status=OrderStatus.PENDING,
         payment_method=data.payment_method,
+
         # Importes.
         subtotal=subtotal,
-        shipping_cost=0.0,
-        discount=0.0,
-        total=subtotal,
+        shipping_cost=shipping_cost,
+        discount=discount,
+        total=total,
         currency="XAF",
-        # Notas.
+
+        # Información adicional.
         customer_note=data.customer_note,
     )
 
     db.add(order)
+
     await db.flush()
 
-    # ----------------------------------------------------------
-    # 4. Crear los items del pedido.
-    # ----------------------------------------------------------
+    # --------------------------------------------------------
+    # 8. CREAR ARTÍCULOS DEL PEDIDO
+    # --------------------------------------------------------
+
     for item_dict in order_items_to_create:
+
         order_item = OrderItem(
             order_id=order.id,
             **item_dict,
         )
+
         db.add(order_item)
 
     await db.flush()
 
-    # Recargar el pedido con sus items.
-    result = await db.execute(
-        select(Order)
-        .options(selectinload(Order.items))
-        .where(Order.id == order.id)
+    # Recargar el pedido con sus artículos.
+
+    await db.refresh(order)
+
+    await db.refresh(
+        order,
+        attribute_names=["items"],
     )
-    return result.scalar_one()
+
+    return order
 
 
 # ============================================================
-# MIS PEDIDOS (comprador)
+# MIS PEDIDOS (COMPRADOR)
 # ============================================================
 
 @router.get(
     "/me",
     response_model=list[OrderRead],
-    summary="Mis pedidos (comprador)",
+    summary="Listar mis pedidos",
 )
 async def list_my_orders(
     current_user: CurrentUser,
     db: Annotated[AsyncSession, Depends(get_db)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[Order]:
-    """Lista los pedidos del usuario autenticado."""
+
     result = await db.execute(
         select(Order)
         .options(selectinload(Order.items))
         .where(Order.buyer_id == current_user.id)
-        .order_by(Order.created_at.desc())
+        .order_by(
+            Order.created_at.desc(),
+            Order.id.desc(),
+        )
+        .limit(limit)
+        .offset(offset)
     )
+
     return list(result.scalars().all())
 
 
 # ============================================================
-# PEDIDOS DE MIS TIENDAS (vendedor)
+# PEDIDOS DE VENDEDORES
 # ============================================================
 
 @router.get(
     "/store/me",
     response_model=list[OrderRead],
-    summary="Pedidos de mis tiendas (vendedor)",
+    summary="Pedidos de mis tiendas",
+    deprecated=True,
 )
 async def list_store_orders(
     current_user: CurrentUser,
-    db: Annotated[AsyncSession, Depends(get_db)],
 ) -> list[Order]:
-    """Lista los pedidos que incluyen productos de las tiendas del vendedor."""
-    # Obtener los IDs de las tiendas del usuario.
-    result = await db.execute(
-        select(Store.id)
-        .where(Store.owner_id == current_user.id)
-        .where(Store.deleted_at.is_(None))
-    )
-    store_ids = [row[0] for row in result.all()]
+    """
+    Endpoint reservado para la futura gestión
+    independiente de pedidos por vendedor.
+    """
 
-    if not store_ids:
-        return []
-
-    # Buscar los pedidos que tengan al menos un item de esas tiendas.
-    result = await db.execute(
-        select(Order)
-        .join(OrderItem, OrderItem.order_id == Order.id)
-        .options(selectinload(Order.items))
-        .where(OrderItem.store_id.in_(store_ids))
-        .distinct()
-        .order_by(Order.created_at.desc())
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=(
+            "La gestión de pedidos se realiza "
+            "actualmente desde administración"
+        ),
     )
-    return list(result.scalars().all())
 
 
 # ============================================================
-# OBTENER UN PEDIDO POR NÚMERO
+# OBTENER PEDIDO POR NÚMERO
 # ============================================================
 
 @router.get(
@@ -301,35 +538,17 @@ async def get_order(
     current_user: CurrentUser,
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> Order:
-    """
-    Devuelve un pedido por su número.
-    Solo el comprador, un vendedor implicado o un admin pueden verlo.
-    """
-    result = await db.execute(
-        select(Order)
-        .options(selectinload(Order.items))
-        .where(Order.order_number == order_number)
+
+    order = await _get_order(
+        db,
+        order_number,
     )
-    order = result.scalar_one_or_none()
 
-    if order is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Pedido no encontrado",
-        )
-
-    # Permisos.
     is_admin = UserRole.ADMIN in current_user.roles
+
     is_buyer = order.buyer_id == current_user.id
 
-    # Obtener las tiendas del usuario.
-    result = await db.execute(
-        select(Store.id).where(Store.owner_id == current_user.id)
-    )
-    my_store_ids = {row[0] for row in result.all()}
-    is_seller = any(item.store_id in my_store_ids for item in order.items)
-
-    if not (is_admin or is_buyer or is_seller):
+    if not (is_admin or is_buyer):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No tienes permiso para ver este pedido",
@@ -339,13 +558,13 @@ async def get_order(
 
 
 # ============================================================
-# CANCELAR PEDIDO (comprador)
+# CANCELAR PEDIDO (COMPRADOR)
 # ============================================================
 
 @router.post(
     "/{order_number}/cancel",
     response_model=OrderRead,
-    summary="Cancelar un pedido (comprador)",
+    summary="Cancelar un pedido pendiente",
 )
 async def cancel_order(
     order_number: str,
@@ -353,21 +572,17 @@ async def cancel_order(
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> Order:
     """
-    Cancela un pedido. Solo el comprador y solo si está en PENDING.
-    Devuelve el stock a las ofertas.
-    """
-    result = await db.execute(
-        select(Order)
-        .options(selectinload(Order.items))
-        .where(Order.order_number == order_number)
-    )
-    order = result.scalar_one_or_none()
+    Permite al comprador cancelar un pedido pendiente.
 
-    if order is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Pedido no encontrado",
-        )
+    Restaura el inventario dentro de la misma
+    transacción de base de datos.
+    """
+
+    order = await _get_order(
+        db,
+        order_number,
+        lock=True,
+    )
 
     if order.buyer_id != current_user.id:
         raise HTTPException(
@@ -378,31 +593,32 @@ async def cancel_order(
     if order.status != OrderStatus.PENDING:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Solo se pueden cancelar pedidos en estado PENDING",
+            detail="Solo se pueden cancelar pedidos pendientes",
         )
 
-    # Devolver el stock a las ofertas.
-    for item in order.items:
-        result = await db.execute(
-            select(Offer).where(Offer.id == item.offer_id)
-        )
-        offer = result.scalar_one_or_none()
-        if offer and not offer.stock_unlimited:
-            offer.stock += item.quantity
-            if offer.status == OfferStatus.OUT_OF_STOCK and offer.stock > 0:
-                offer.status = OfferStatus.ACTIVE
+    await _restore_order_stock(
+        db,
+        order,
+    )
 
     order.status = OrderStatus.CANCELLED
+
     order.cancelled_at = datetime.now(timezone.utc)
 
     await db.flush()
+
     await db.refresh(order)
+
+    await db.refresh(
+        order,
+        attribute_names=["items"],
+    )
 
     return order
 
 
 # ============================================================
-# CAMBIAR ESTADO DEL PEDIDO (vendedor o admin)
+# ACTUALIZAR ESTADO DEL PEDIDO (ADMIN)
 # ============================================================
 
 @router.patch(
@@ -413,81 +629,131 @@ async def cancel_order(
 async def update_order_status(
     order_number: str,
     data: OrderStatusUpdate,
-    current_user: CurrentUser,
+    current_admin: CurrentAdmin,
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> Order:
     """
-    Cambia el estado de un pedido.
-    Solo el vendedor implicado o un admin pueden hacerlo.
+    Permite al administrador cambiar el estado
+    del pedido respetando las transiciones válidas.
     """
-    result = await db.execute(
-        select(Order)
-        .options(selectinload(Order.items))
-        .where(Order.order_number == order_number)
-    )
-    order = result.scalar_one_or_none()
 
-    if order is None:
+    order = await _get_order(
+        db,
+        order_number,
+        lock=True,
+    )
+
+    # Una actualización repetida no tiene efectos adicionales.
+
+    if order.status == data.status:
+        return order
+
+    allowed_statuses = ALLOWED_STATUS_TRANSITIONS.get(
+        order.status,
+        set(),
+    )
+
+    if data.status not in allowed_statuses:
+
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Pedido no encontrado",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"No se permite cambiar el estado "
+                f"de {order.status.value} "
+                f"a {data.status.value}"
+            ),
         )
 
-    # Permisos.
-    is_admin = UserRole.ADMIN in current_user.roles
-    result = await db.execute(
-        select(Store.id).where(Store.owner_id == current_user.id)
-    )
-    my_store_ids = {row[0] for row in result.all()}
-    is_seller = any(item.store_id in my_store_ids for item in order.items)
-
-    if not (is_admin or is_seller):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="No tienes permiso para cambiar el estado de este pedido",
-        )
-
-    # Aplicar el cambio de estado.
-    order.status = data.status
-
-    # Registrar la fecha correspondiente.
     now = datetime.now(timezone.utc)
-    if data.status == OrderStatus.CONFIRMED:
-        order.confirmed_at = now
-    elif data.status == OrderStatus.SHIPPED:
-        order.shipped_at = now
-    elif data.status == OrderStatus.DELIVERED:
-        order.delivered_at = now
-    elif data.status == OrderStatus.CANCELLED:
+
+    # Restaurar inventario si el administrador cancela.
+
+    if data.status == OrderStatus.CANCELLED:
+
+        # No cancelar pagos que necesiten reembolso.
+        if order.payment_method != PaymentMethod.COD:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Este pedido requiere una revisión del pago",
+            )
+
+        await _restore_order_stock(
+            db,
+            order,
+        )
+
         order.cancelled_at = now
 
+    elif data.status == OrderStatus.CONFIRMED:
+
+        order.confirmed_at = now
+
+    elif data.status == OrderStatus.SHIPPED:
+
+        order.shipped_at = now
+
+    elif data.status == OrderStatus.DELIVERED:
+
+        order.delivered_at = now
+
+    order.status = data.status
+
     await db.flush()
+
     await db.refresh(order)
+
+    await db.refresh(
+        order,
+        attribute_names=["items"],
+    )
 
     return order
 
 
 # ============================================================
-# LISTAR TODOS LOS PEDIDOS (admin)
+# LISTAR TODOS LOS PEDIDOS (ADMIN)
 # ============================================================
 
 @router.get(
     "",
     response_model=list[OrderRead],
-    summary="Listar todos los pedidos (admin)",
+    summary="Listar todos los pedidos",
 )
 async def list_all_orders(
     current_admin: CurrentAdmin,
     db: Annotated[AsyncSession, Depends(get_db)],
-    limit: int = 50,
-    offset: int = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    order_status: OrderStatus | None = None,
 ) -> list[Order]:
-    """Lista todos los pedidos del sistema. Solo admin."""
-    result = await db.execute(
+    """
+    Lista todos los pedidos del marketplace.
+
+    Permite paginación y filtrado por estado.
+    Solo disponible para administradores.
+    """
+
+    query = (
         select(Order)
         .options(selectinload(Order.items))
-        .order_by(Order.created_at.desc())
+    )
+
+    if order_status is not None:
+
+        query = query.where(
+            Order.status == order_status
+        )
+
+    query = (
+        query
+        .order_by(
+            Order.created_at.desc(),
+            Order.id.desc(),
+        )
         .limit(limit)
         .offset(offset)
     )
+
+    result = await db.execute(query)
+
     return list(result.scalars().all())
