@@ -4,7 +4,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -49,8 +49,8 @@ async def list_stores(
     db: Annotated[AsyncSession, Depends(get_db)],
     vertical: StoreVertical | None = None,
     city: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
 ) -> list[Store]:
     """
     Devuelve las tiendas verificadas y activas.
@@ -115,6 +115,8 @@ async def get_store(
     result = await db.execute(
         select(Store)
         .where(Store.slug == slug)
+        .where(Store.is_active.is_(True))
+        .where(Store.is_verified.is_(True))
         .where(Store.deleted_at.is_(None))
     )
     store = result.scalar_one_or_none()

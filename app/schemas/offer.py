@@ -35,7 +35,7 @@ class OfferBase(BaseModel):
 
 class OfferCreate(OfferBase):
     """Datos para crear una oferta."""
-    pass
+    store_id: int = Field(gt=0)
 
 
 # ============================================================

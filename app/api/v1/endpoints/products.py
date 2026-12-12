@@ -21,6 +21,7 @@ from app.models.category import Category
 from app.models.offer import Offer, OfferStatus
 from app.models.product import Product, ProductApprovalStatus
 from app.models.store import Store
+from app.models.user import UserRole
 from app.schemas.offer import OfferCreate, OfferRead
 from app.schemas.product import (
     ProductCreate,
@@ -109,6 +110,13 @@ async def list_products(
         select(Offer.product_id)
         .where(Offer.status == OfferStatus.ACTIVE)
         .where(Offer.deleted_at.is_(None))
+        .where(
+            Offer.store.has(
+                Store.is_active.is_(True)
+                & Store.is_verified.is_(True)
+                & Store.deleted_at.is_(None)
+            )
+        )
     )
 
     if in_stock:
@@ -219,7 +227,17 @@ async def get_product(
     result = await db.execute(
         select(Product)
         .options(
-            selectinload(Product.offers).selectinload(Offer.store)
+            selectinload(
+                Product.offers.and_(
+                    Offer.status == OfferStatus.ACTIVE,
+                    Offer.deleted_at.is_(None),
+                    Offer.store.has(
+                        Store.is_active.is_(True)
+                        & Store.is_verified.is_(True)
+                        & Store.deleted_at.is_(None)
+                    ),
+                )
+            ).selectinload(Offer.store)
         )
         .where(Product.slug == slug)
         .where(Product.is_active.is_(True))
@@ -232,6 +250,8 @@ async def get_product(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Producto no encontrado",
         )
+
+    return product
 
 
 # ============================================================
@@ -250,6 +270,15 @@ async def create_product(
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> Product:
     """Propone un producto nuevo. Entra en estado PENDING."""
+    if not any(
+        role in current_user.roles
+        for role in (UserRole.VENDOR, UserRole.ADMIN)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Vendor or administrator role required",
+        )
+
     result = await db.execute(
         select(Product).where(Product.slug == data.slug)
     )
@@ -338,6 +367,7 @@ async def create_offer(
     result = await db.execute(
         select(Product)
         .where(Product.id == product_id)
+        .where(Product.is_active.is_(True))
         .where(Product.approval_status == ProductApprovalStatus.APPROVED)
     )
     if result.scalar_one_or_none() is None:
@@ -348,10 +378,11 @@ async def create_offer(
 
     result = await db.execute(
         select(Store)
+        .where(Store.id == data.store_id)
         .where(Store.owner_id == current_user.id)
         .where(Store.is_active.is_(True))
+        .where(Store.is_verified.is_(True))
         .where(Store.deleted_at.is_(None))
-        .limit(1)
     )
     store = result.scalar_one_or_none()
 
@@ -364,7 +395,7 @@ async def create_offer(
     offer = Offer(
         product_id=product_id,
         store_id=store.id,
-        **data.model_dump(),
+        **data.model_dump(exclude={"store_id"}),
     )
     db.add(offer)
     await db.flush()
@@ -409,6 +440,12 @@ async def set_product_attributes(
         )
 
     # Verificar que los valores existen.
+    if UserRole.ADMIN not in current_user.roles:
+        raise HTTPException(
+            status_code=403,
+            detail="Only administrators can modify shared product attributes",
+        )
+
     if data.value_ids:
         result = await db.execute(
             select(AttributeValue).where(AttributeValue.id.in_(data.value_ids))
