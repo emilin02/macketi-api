@@ -292,7 +292,7 @@ async def test_concurrent_orders_no_overselling(
 
         finally:
             await engine.dispose()
-    
+
 @pytest.mark.asyncio
 async def test_multi_item_order_rollback(
     integration_db_guard,
