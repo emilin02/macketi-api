@@ -651,3 +651,183 @@ async def test_catalog_offer_filters(
     )
 
     assert response.status_code == 400
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hash_type",
+    ["wordpress_bcrypt", "phpass", "native_bcrypt"],
+)
+@pytest.mark.parametrize(
+    "endpoint",
+    ["login", "token"],
+)
+async def test_legacy_password_upgrade(
+    client,
+    integration_session,
+    hash_type,
+    endpoint,
+):
+    import base64
+    import hashlib
+    import hmac
+
+    from passlib.hash import bcrypt, phpass
+
+    from app.core.security import (
+        verify_password,
+        password_needs_upgrade,
+    )
+
+    password = "MacketiLegacy2026!"
+
+    if hash_type == "wordpress_bcrypt":
+        digest = hmac.new(
+            b"wp-sha384",
+            password.encode("utf-8"),
+            hashlib.sha384,
+        ).digest()
+
+        prepared = base64.b64encode(
+            digest
+        ).decode("ascii")
+
+        old_hash = "$wp" + bcrypt.using(
+            ident="2y",
+            rounds=4,
+        ).hash(prepared)
+
+    elif hash_type == "phpass":
+        old_hash = phpass.using(
+            rounds=8
+        ).hash(password)
+
+    else:
+        old_hash = bcrypt.using(
+            rounds=4
+        ).hash(password)
+
+    email = f"legacy-{uuid4().hex}@example.com"
+
+    user = User(
+        email=email,
+        password_hash=old_hash,
+        roles=[UserRole.BUYER],
+        is_active=True,
+    )
+
+    integration_session.add(user)
+    await integration_session.flush()
+
+    user_id = user.id
+
+    await integration_session.commit()
+
+    async def login(candidate):
+        if endpoint == "login":
+            return await client.post(
+                f"{PREFIX}/auth/login",
+                json={
+                    "email": email,
+                    "password": candidate,
+                },
+            )
+
+        return await client.post(
+            f"{PREFIX}/auth/token",
+            data={
+                "username": email,
+                "password": candidate,
+                "grant_type": "password",
+            },
+        )
+
+    async def stored_hash():
+        return await integration_session.scalar(
+            select(User.password_hash).where(
+                User.id == user_id
+            )
+        )
+
+    # Incorrect passwords must not modify the hash.
+    response = await login("IncorrectPassword")
+
+    assert response.status_code == 401
+    assert await stored_hash() == old_hash
+
+    # Successful login must upgrade the hash.
+    response = await login(password)
+
+    result = check(response, 200)
+
+    assert result["access_token"]
+    assert result["user"]["id"] == user_id
+
+    new_hash = await stored_hash()
+
+    assert new_hash != old_hash
+    assert new_hash.startswith("$bcrypt-sha256$")
+    assert verify_password(password, new_hash)
+    assert not password_needs_upgrade(new_hash)
+
+    # The new token must work.
+    response = await client.get(
+        f"{PREFIX}/auth/me",
+        headers=auth_headers(
+            result["access_token"]
+        ),
+    )
+
+    assert check(response, 200)["id"] == user_id
+
+    # A second login must not regenerate the hash.
+    response = await login(password)
+
+    check(response, 200)
+
+    assert await stored_hash() == new_hash
+
+
+@pytest.mark.asyncio
+async def test_inactive_legacy_user_not_upgraded(
+    client,
+    integration_session,
+):
+    from passlib.hash import phpass
+
+    password = "MacketiInactive2026!"
+    old_hash = phpass.using(
+        rounds=8
+    ).hash(password)
+
+    email = f"inactive-{uuid4().hex}@example.com"
+
+    user = User(
+        email=email,
+        password_hash=old_hash,
+        roles=[UserRole.BUYER],
+        is_active=False,
+    )
+
+    integration_session.add(user)
+    await integration_session.flush()
+
+    user_id = user.id
+
+    await integration_session.commit()
+
+    response = await client.post(
+        f"{PREFIX}/auth/login",
+        json={
+            "email": email,
+            "password": password,
+        },
+    )
+
+    assert response.status_code == 403
+
+    current_hash = await integration_session.scalar(
+        select(User.password_hash).where(
+            User.id == user_id
+        )
+    )
+
+    assert current_hash == old_hash
