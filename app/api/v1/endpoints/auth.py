@@ -15,7 +15,7 @@ from app.core.security import (
     verify_password,
 )
 from app.db.session import get_db
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.auth import LoginRequest, TokenResponse
 from app.schemas.user import UserCreate, UserRead
 
@@ -55,7 +55,7 @@ async def register(
         password_hash=hash_password(data.password),
         full_name=data.full_name,
         phone=data.phone,
-        roles=data.roles,
+        roles=[UserRole.BUYER],
     )
 
     db.add(user)
@@ -91,7 +91,7 @@ async def login(
             detail="Email o contraseña incorrectos",
         )
 
-    if not user.is_active:
+    if not user.is_active or user.deleted_at is not None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Usuario inactivo",
@@ -148,7 +148,7 @@ async def login_swagger(
             detail="Email o contraseña incorrectos",
         )
 
-    if not user.is_active:
+    if not user.is_active or user.deleted_at is not None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Usuario inactivo",

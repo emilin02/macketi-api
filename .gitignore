@@ -23,3 +23,15 @@ htmlcov/
 # Docker
 postgres_data/
 redis_data/
+
+# Sensitive files
+.env.*
+!.env.example
+!.env.template
+*.sql
+*.sql.gz
+*.dump
+*.bak
+*.pem
+*.key
+backups/

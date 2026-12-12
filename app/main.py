@@ -4,7 +4,11 @@
 # Aquí se crea la aplicación, se configuran los middlewares
 # y se incluyen los routers de la API.
 
-from fastapi import FastAPI
+import logging
+
+from fastapi import FastAPI, HTTPException
+
+logger = logging.getLogger(__name__)
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
@@ -69,5 +73,9 @@ async def health_check_db():
             result = await session.execute(text("SELECT 1"))
             value = result.scalar()
         return {"status": "ok", "db_result": value}
-    except Exception as e:
-        return {"status": "error", "detail": str(e)}
+    except Exception:
+        logger.exception("Database health check failed")
+        raise HTTPException(
+            status_code=503,
+            detail="Database unavailable",
+        )

@@ -30,7 +30,7 @@ class UserCreate(UserBase):
     password: str = Field(min_length=8, max_length=100)
     # Por defecto, todo el que se registra es comprador.
     # Si quiere ser vendedor, se cambia después.
-    roles: list[UserRole] = [UserRole.BUYER]
+    # Roles are assigned by the server.
 
 
 # ============================================================
