@@ -4,6 +4,7 @@ from app.models.category import Category
 from app.models.brand import Brand
 from app.models.product import Product
 from app.models.offer import Offer, OfferCondition, OfferStatus
+from app.models.offer_variant import OfferVariant, OfferVariantAttributeValue
 from app.models.product_image import ProductImage
 from app.models.attribute import Attribute
 from app.models.attribute_value import AttributeValue
@@ -21,6 +22,7 @@ __all__ = [
     "Brand",
     "Product",
     "Offer", "OfferCondition", "OfferStatus",
+    "OfferVariant", "OfferVariantAttributeValue",
     "ProductImage",
     "Attribute",
     "AttributeValue",

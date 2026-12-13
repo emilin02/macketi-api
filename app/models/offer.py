@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     Boolean,
+    text,
     DateTime,
     Enum as SQLEnum,
     ForeignKey,
@@ -77,6 +78,9 @@ class Offer(Base, TimestampMixin):
         nullable=False,
         index=True,
     )
+
+    requires_variant: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
+    variants = relationship("OfferVariant", back_populates="offer")
 
     # Precio y stock
     price: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)

@@ -12,7 +12,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from sqlalchemy import CheckConstraint, ForeignKey, Integer, Numeric, String
+from sqlalchemy import CheckConstraint, ForeignKey, ForeignKeyConstraint, Integer, Numeric, String
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -29,6 +30,8 @@ class OrderItem(Base, TimestampMixin):
     __tablename__ = "order_items"
 
     __table_args__ = (
+        ForeignKeyConstraint(["offer_id", "variant_id"], ["offer_variants.offer_id", "offer_variants.id"], name="fk_order_items_offer_variant", ondelete="RESTRICT"),
+        CheckConstraint("stock_reserved_from IN ('OFFER','VARIANT') AND (stock_reserved_from <> 'VARIANT' OR variant_id IS NOT NULL)", name="ck_order_items_stock_source"),
         CheckConstraint(
             "stock_reserved >= 0 AND stock_reserved <= quantity",
             name="ck_order_items_stock_reserved",
@@ -50,6 +53,10 @@ class OrderItem(Base, TimestampMixin):
         nullable=False,
         index=True,
     )
+
+    variant_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    variant_attributes: Mapped[dict | None] = mapped_column(JSONB)
+    stock_reserved_from: Mapped[str] = mapped_column(String(12), server_default="OFFER", default="OFFER")
 
     # Tienda (para agrupar pedidos por tienda fácilmente).
     store_id: Mapped[int] = mapped_column(
